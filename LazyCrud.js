@@ -1,4 +1,6 @@
-import Sequelize, { QueryTypes } from 'sequelize'
+import Sequelize from 'sequelize'
+// Sequelize's own helpers for preparing a find: the bulk queries below are built the way findAll builds its one
+import Utils from 'sequelize/lib/utils'
 
 let db = {}
 let sequelize = null
@@ -18,27 +20,24 @@ export const crud = {
   },
   count: async function (session, { model, search = {} }) {
     const include = []
-    const where = resolveOpsInSearchQuery({ model, search, include, isCount: true })
+    const where = searchToWhere({ model, search, include })
     return db[model].count({ where, include })
   },
   create: async function (session, { model, objValues }) {
     const newEntry = await db[model].create(objValues)
     const entryId = newEntry.id
-    Object.keys(objValues)
-      .forEach(memberModel => {
+    // awaited: whoever hears of the new entry can ask for its members right away
+    await Promise.all(Object.keys(objValues)
+      .filter(memberModel => {
         const association = db[model].associations[memberModel]
-        if (association) {
-          if (['BelongsToMany', 'HasMany'].includes(association.associationType)) {
-            const memberEntryIds = objValues[memberModel]
-            this.setMembers(session, {
-              model,
-              entryId,
-              memberModel,
-              memberEntryIds
-            })
-          }
-        }
+        return association && ['BelongsToMany', 'HasMany'].includes(association.associationType)
       })
+      .map(memberModel => this.setMembers(session, {
+        model,
+        entryId,
+        memberModel,
+        memberEntryIds: objValues[memberModel]
+      })))
     // TODO prevent duplicate events from calling both setMembers and this
     changeListener(session, {
       created: [
@@ -96,7 +95,7 @@ export const crud = {
       }
     }
 
-    const where = resolveOpsInSearchQuery({ model, search, include })
+    const where = searchToWhere({ model, search, include })
     const rows = await db[model].findAll({ attributes, where, limit, offset, order, include })
     const ids = rows.map(row => row.id)
     return Array.from(new Set(ids))
@@ -193,13 +192,24 @@ export const crud = {
       })
     })
     await Promise.all(updateMembersPromises)
-    const updatedEntry = await objEntry.update(objValues)
-    objValues.updatedAt = objEntry.updatedAt
-    changeListener(session, {
-      updated: [
-        [model, [entryId], objValues]
-      ]
-    })
+    objEntry.set(objValues)
+    // asked before the save, which forgets it
+    const changedFields = objEntry.changed() || []
+    const updatedEntry = await objEntry.save()
+    if (changedFields.length > 0) {
+      const changed = {}
+      changedFields.forEach(field => {
+        changed[field] = updatedEntry[field]
+      })
+      if (updatedEntry.updatedAt !== undefined) {
+        changed.updatedAt = updatedEntry.updatedAt
+      }
+      changeListener(session, {
+        updated: [
+          [model, [entryId], changed]
+        ]
+      })
+    }
     return updatedEntry
   },
   delete: async function (session, { model, entryId }) {
@@ -259,68 +269,111 @@ async function addOrRemoveMember (session, accessorStr, { model, entryId, member
   throw new Error(`${model} & ${memberModel} are not in a many-to-many relationship`)
 }
 
-// what could possibly go wrong
-
-function generateBulkSelectQuery ({ model, searches, order, limit, offset, isCount = false }) {
-  const include = []
-
-  if (!isCount) {
-    // order by name by default, if model has name field
-    if (!Array.isArray(order) || order.length === 0) {
-      order = db[model].getAttributes().name ? ['name'] : []
-    } else if (Array.isArray(order[0])) {
-      // 'Locations' to object in db['Locations'] etc
-      const orderFirstArgument = order[0][0]
-      if (db[orderFirstArgument]) {
-        order[0][0] = db[orderFirstArgument]
-        include.push({
-          model: db[orderFirstArgument],
-          attributes: []
-        })
+// A search is a Sequelize where clause sent as JSON, with two additions:
+//
+//   operator names as keys         { id: { gt: 1 } }, { or: [{ id: 1 }, { id: 2 }] }
+//   a related model's name as key  { Systems: 3 }, { Displays: [1, 2] }, { Displays: { name: { like: 'a%' } } }
+//
+// The second finds the entries that belong to those: for the parent in a has-many it is that parent's foreign
+// key here, for a many-to-many a join. Returns the where clause and adds the joins it needs to `include`.
+// A model related both ways is taken as the parent.
+function searchToWhere ({ model, search, include }) {
+  const where = {}
+  if (!search || typeof search !== 'object') {
+    return where
+  }
+  Object.keys(search).forEach(field => {
+    where[Sequelize.Op[field] || field] = resolveOps(model, search[field])
+  })
+  Object.keys(search).forEach(key => {
+    const association = (db[key] && db[key].associations[model]) || {}
+    const { associationType, foreignKey } = association
+    if (associationType === 'HasMany') {
+      where[foreignKey] = where[key]
+      delete where[key]
+    } else if (associationType === 'BelongsToMany') {
+      const parentSearch = search[key]
+      // it may be joined already, to order by
+      let inc = include.find(inc => inc.model === db[key])
+      if (!inc) {
+        inc = { model: db[key], attributes: ['id'] }
+        include.push(inc)
       }
+      inc.required = true
+      inc.where = parentSearch && typeof parentSearch === 'object' && !Array.isArray(parentSearch)
+        ? resolveOps(key, parentSearch)
+        : { id: parentSearch }
+      delete where[key]
+    }
+  })
+  return where
+}
+
+// Operator names to Sequelize's operators, all the way down. A string that is the name of one of the model's
+// columns is that column: { updatedAt: { gt: 'createdAt' } }
+function resolveOps (model, search) {
+  if (Array.isArray(search)) {
+    return search.map(subSearch => resolveOps(model, subSearch))
+  }
+  if (search && typeof search === 'object') {
+    const resolved = {}
+    Object.keys(search).forEach(opOrField => {
+      resolved[Sequelize.Op[opOrField] || opOrField] = resolveOps(model, search[opOrField])
+    })
+    return resolved
+  }
+  if (typeof search === 'string' && db[model].getAttributes()[search]) {
+    return Sequelize.col(search)
+  }
+  return search
+}
+
+// Many searches of one model as one statement: a SELECT each, numbered, joined by UNION.
+function generateBulkSelectQuery ({ model, searches, order, limit, offset, isCount = false }) {
+  const orderInclude = []
+
+  if (isCount) {
+    order = []
+  } else if (!Array.isArray(order) || order.length === 0) {
+    // order by name by default, if model has name field
+    order = db[model].getAttributes().name ? ['name'] : []
+  } else if (Array.isArray(order[0])) {
+    // 'Locations' to object in db['Locations'] etc
+    const orderFirstArgument = order[0][0]
+    if (db[orderFirstArgument]) {
+      order[0][0] = db[orderFirstArgument]
+      orderInclude.push({
+        model: db[orderFirstArgument],
+        attributes: []
+      })
     }
   }
 
   const dbModel = db[model]
+  const { queryGenerator } = dbModel
   const sqlQueries = searches
     .map((search, queryindex) => {
-      const attributes = []
+      // lowercase: postgres hands column names back in lowercase
+      const attributes = [[Sequelize.literal(String(queryindex)), 'queryindex']]
       if (isCount) {
-        attributes.push([Sequelize.literal('COUNT(*)'), 'found'])
+        // distinct: a join gives an entry a row per match
+        const id = `${queryGenerator.quoteIdentifier(dbModel.name)}.${queryGenerator.quoteIdentifier('id')}`
+        attributes.push([Sequelize.literal(`COUNT(DISTINCT(${id}))`), 'found'])
       } else {
-        // return the primaryKey, usually "id"
-        const primaryKey = Object.values(dbModel.primaryKeys)[0]
-        attributes.push(primaryKey.field)
+        attributes.push('id')
+        // Fetch attributes used for ordering. Well, unless attr is 'id' since it's already added
+        order.forEach(item => {
+          if (Array.isArray(item) && typeof item[0] === 'string' && item[0] !== 'id') {
+            attributes.push(item[0])
+          }
+        })
       }
 
-      // Fetch attributes used for ordering. Well, unless attr is 'id' since it's already added
-      order.forEach(item => {
-        if (Array.isArray(item) && typeof item[0] === 'string' && item[0] !== 'id') {
-          attributes.push(item[0])
-        }
-      })
-
-      const where = resolveOpsInSearchQuery({ model, search, include })
-      if (dbModel.options.paranoid) {
-        where.deletedAt = null
-      }
-      const options = {
-        type: QueryTypes.SELECT,
-        model: dbModel,
-        where,
-        order,
-        limit,
-        offset,
-        include,
-        attributes,
-        distinct: isCount
-      }
-      const tableName = dbModel.getTableName()
-
-      // Prefix each query with a queryindex, like SELECT 0 AS queryindex, SELECT 1 AS queryindex etc
-      // CANNOT be camelCase, must be lowercase, because postgres is silly and return it as lowercase
-      return dbModel.queryGenerator.selectQuery(tableName, options, dbModel)
-        .replace('SELECT', `SELECT ${queryindex} AS queryindex,`)
+      // its own joins: one search's must not narrow the next
+      const include = orderInclude.map(inc => ({ ...inc }))
+      const where = searchToWhere({ model, search, include })
+      // raw: nothing is added to what is selected (a count has no id column)
+      return generateSelectQuery(dbModel, { where, order, limit, offset, include, attributes, raw: true })
     })
 
   return sqlQueries
@@ -331,53 +384,29 @@ function generateBulkSelectQuery ({ model, searches, order, limit, offset, isCou
     .join(' UNION ')
 }
 
-function resolveOpsInSearchQuery ({ model, search, include, isCount = false }) {
-  let where = search
-  includeParentModels({ model, search, include, isCount })
-  if (Array.isArray(search)) {
-    where = search.map(subSearch => resolveOpsInSearchQuery({ model, search: subSearch, include, isCount }))
-  } else if (search && typeof search === 'object') {
-    where = {}
-    Object.keys(search).forEach(opOrField => {
-      where[Sequelize.Op[opOrField] || opOrField] = resolveOpsInSearchQuery({ model, search: search[opOrField], include, isCount })
-    })
-  } else if (db[model].getAttributes()[search]) {
-    // ex. updatedAt = col(createdAt)
-    where = Sequelize.col(search)
+// The SELECT that dbModel.findAll(options) would run, as text. This is findAll up to the point where it runs
+// the query (sequelize/lib/model.js), hooks left out: scopes, joins, attributes and soft deletes are all
+// applied as there. It uses Sequelize's private methods, so check it against findAll when Sequelize is raised.
+function generateSelectQuery (dbModel, options) {
+  const tableNames = {}
+  tableNames[dbModel.getTableName(options)] = true
+  options = Utils.cloneDeep(options)
+
+  dbModel._injectScope(options)
+  dbModel._conformIncludes(options, dbModel)
+  dbModel._expandAttributes(options)
+  dbModel._expandIncludeAll(options)
+
+  options.originalAttributes = dbModel._injectDependentVirtualAttributes(options.attributes)
+
+  if (options.include) {
+    options.hasJoin = true
+    dbModel._validateIncludedElements(options, tableNames)
   }
-  return where
-}
 
-function includeParentModels ({ model, search, include, isCount }) {
-  const searchParams = Object.keys(search || {})
-  searchParams.forEach(searchKey => {
-    const association = (db[model] && db[model].associations[searchKey]) || {}
-    const { associationType } = association
-    if (associationType === 'BelongsToMany') {
-      const { combinedName, target, through, as } = association
-      const parentSearch = search[searchKey]
-      // since it might be included by the "order" code above already
-      let inc = include.find(inc => inc.model === db[combinedName])
-      if (!inc) {
-        inc = {
-          as,
-          parent: {
-            model: db[model]
-          },
-          association,
-          model: target,
-          through: {
-            model: through.model,
-            attributes: []
-          },
-          attributes: []
-        }
-        include.push(inc)
-      }
-      inc.required = true
-      inc.where = { id: parentSearch }
+  Utils.mapFinderOptions(options, dbModel)
+  options = dbModel._paranoidClause(dbModel, options)
 
-      delete search[searchKey]
-    }
-  })
+  const selectOptions = { ...options, tableNames: Object.keys(tableNames) }
+  return dbModel.queryGenerator.selectQuery(dbModel.getTableName(selectOptions), selectOptions, dbModel)
 }
